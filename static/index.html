@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>베어링 디지털 트윈</title>
+<script src="/static/vendor/three.min.js"></script>
+<script src="/static/vendor/chart.umd.min.js"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --page:       #0d0d0d;
+    --surface:    #1a1a19;
+    --ink:        #ffffff;
+    --ink-2:      #c3c2b7;
+    --muted:      #898781;
+    --grid:       #2c2c2a;
+    --border:     rgba(255,255,255,0.10);
+    --series-1:   #3987e5;  /* 스펙트럼/RMS */
+    --series-7:   #9085e9;  /* kurtosis */
+    --good:       #0ca30c;
+    --warning:    #fab219;
+    --critical:   #d03b3b;
+  }
+  * { margin: 0; box-sizing: border-box; }
+  body {
+    background: var(--page); color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    padding: 16px; min-height: 100vh;
+  }
+  header { display: flex; align-items: baseline; gap: 16px; margin-bottom: 14px; flex-wrap: wrap; }
+  h1 { font-size: 1.15rem; font-weight: 650; }
+  #clock { color: var(--ink-2); font-size: .85rem; }
+  .grid {
+    display: grid; gap: 12px;
+    grid-template-columns: 340px 1fr 1fr;
+    grid-template-rows: auto auto auto;
+    grid-template-areas: "twin spec spec" "tiles rms kurt" "live live live";
+  }
+  @media (max-width: 1100px) {
+    .grid { grid-template-columns: 1fr 1fr; grid-template-areas: "twin spec" "tiles tiles" "rms kurt" "live live"; }
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 14px;
+  }
+  .card h2 { font-size: .8rem; font-weight: 600; color: var(--ink-2); margin-bottom: 8px; letter-spacing: .02em; }
+  #twin-card { grid-area: twin; display: flex; flex-direction: column; }
+  #live-card { grid-area: live; }
+  #live-card .row { display: flex; gap: 12px; align-items: stretch; flex-wrap: wrap; }
+  #live-card .tiles { flex: 0 0 320px; grid-template-columns: repeat(2, 1fr); }
+  #live-card .chart-box { flex: 1 1 300px; height: 150px; min-width: 260px; }
+  #live-status { color: var(--muted); font-size: .8rem; margin-bottom: 6px; }
+  #spec-card { grid-area: spec; }
+  #tiles-card { grid-area: tiles; }
+  #rms-card { grid-area: rms; }
+  #kurt-card { grid-area: kurt; }
+  #twin-canvas { width: 100%; height: 260px; border-radius: 6px; }
+  .chart-box { position: relative; height: 240px; }
+  .chart-box.small { height: 170px; }
+
+  /* 상태등 + RUL */
+  #statusline { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+  .lamp { width: 16px; height: 16px; border-radius: 50%; background: var(--good); box-shadow: 0 0 12px 2px var(--good); }
+  .lamp.warning { background: var(--warning); box-shadow: 0 0 12px 2px var(--warning); }
+  .lamp.critical { background: var(--critical); box-shadow: 0 0 14px 3px var(--critical); animation: blink 0.9s infinite; }
+  @keyframes blink { 50% { opacity: 0.35; } }
+  #state-label { font-weight: 650; }
+  #state-desc { color: var(--ink-2); font-size: .8rem; }
+
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .tile { background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+  .tile .k { font-size: .7rem; color: var(--muted); }
+  .tile .v { font-size: 1.25rem; font-weight: 650; margin-top: 2px; }
+  .tile .v small { font-size: .7rem; color: var(--ink-2); font-weight: 400; }
+  #rul-tile .v { color: var(--warning); }
+  #rul-tile.critical .v { color: var(--critical); }
+  progress { width: 100%; height: 6px; accent-color: var(--series-1); margin-top: 10px; }
+  #controls { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  select, button {
+    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: .8rem; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚙️ 베어링 예지보전 디지털 트윈</h1>
+  <span id="clock">연결 대기 중…</span>
+  <div id="controls">
+    <label for="bearing" style="color:var(--muted);font-size:.8rem">재생 데이터</label>
+    <select id="bearing">
+      <option value="Bearing1_1">XJTU Bearing1_1 (돌발 파손형)</option>
+      <option value="Bearing1_2">XJTU Bearing1_2</option>
+      <option value="Bearing1_3">XJTU Bearing1_3 (점진 열화형)</option>
+    </select>
+    <button id="restart">▶ 재생</button>
+  </div>
+</header>
+
+<div class="grid">
+  <div class="card" id="twin-card">
+    <h2>3D 트윈 — 외륜 색상 = 열화 단계</h2>
+    <canvas id="twin-canvas"></canvas>
+    <div id="statusline">
+      <div class="lamp" id="lamp"></div>
+      <div>
+        <div id="state-label">정상</div>
+        <div id="state-desc">기준선 대비 RMS &lt; 2배</div>
+      </div>
+    </div>
+    <progress id="progress" value="0" max="123"></progress>
+  </div>
+
+  <div class="card" id="spec-card">
+    <h2>실시간 엔벨로프 스펙트럼 (0–400 Hz) — 세로선: BPFO 이론값과 고조파</h2>
+    <div class="chart-box"><canvas id="spec-chart"></canvas></div>
+  </div>
+
+  <div class="card" id="tiles-card">
+    <h2>건전성 지표</h2>
+    <div class="tiles">
+      <div class="tile" id="rul-tile"><div class="k">예측 잔여수명 (RUL)</div><div class="v" id="rul">—</div></div>
+      <div class="tile"><div class="k">RMS <small>(기준선 대비)</small></div><div class="v" id="rms">—</div></div>
+      <div class="tile"><div class="k">Kurtosis</div><div class="v" id="kurt">—</div></div>
+      <div class="tile"><div class="k">Peak</div><div class="v" id="peak">—</div></div>
+      <div class="tile"><div class="k">Crest factor</div><div class="v" id="crest">—</div></div>
+      <div class="tile"><div class="k">BPFO 피크/노이즈</div><div class="v" id="bpfo">—</div></div>
+    </div>
+  </div>
+
+  <div class="card" id="rms-card">
+    <h2>RMS 추이 (열화 진행도)</h2>
+    <div class="chart-box small"><canvas id="rms-chart"></canvas></div>
+  </div>
+
+  <div class="card" id="kurt-card">
+    <h2>Kurtosis 추이 (조기 경보)</h2>
+    <div class="chart-box small"><canvas id="kurt-chart"></canvas></div>
+  </div>
+
+  <div class="card" id="live-card">
+    <h2>실물 채널 — ESP32 / Phyphox (POST /ingest)</h2>
+    <div id="live-status">아직 수신된 실측 데이터가 없습니다. 장치가 POST /ingest 로 전송하면 자동 표시됩니다.</div>
+    <div class="row" id="live-row" style="display:none">
+      <div class="tiles">
+        <div class="tile"><div class="k">실측 RMS <small id="live-ratio"></small></div><div class="v" id="live-rms">—</div></div>
+        <div class="tile"><div class="k">실측 Kurtosis</div><div class="v" id="live-kurt">—</div></div>
+      </div>
+      <div class="chart-box"><canvas id="live-chart"></canvas></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const COL = {
+  s1: css('--series-1'), s7: css('--series-7'),
+  good: css('--good'), warning: css('--warning'), critical: css('--critical'),
+  grid: css('--grid'), muted: css('--muted'), ink2: css('--ink-2'),
+};
+
+/* ── Chart.js 공통 옵션 ── */
+Chart.defaults.color = COL.muted;
+Chart.defaults.borderColor = COL.grid;
+Chart.defaults.font.family = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+Chart.defaults.animation = false;
+
+/* BPFO 마커 세로선 플러그인 */
+const faultLines = {
+  id: 'faultLines',
+  afterDraw(chart, args, opts) {
+    if (!opts.freqs) return;
+    const { ctx, chartArea: a, scales: { x } } = chart;
+    ctx.save();
+    for (const [mult, alpha] of [[1, 0.9], [2, 0.5], [3, 0.3]]) {
+      const fx = opts.freqs.BPFO * mult;
+      if (fx > x.max) continue;
+      const px = x.getPixelForValue(fx);
+      ctx.strokeStyle = `rgba(208,59,59,${alpha})`;
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(px, a.top); ctx.lineTo(px, a.bottom); ctx.stroke();
+      if (mult === 1) {
+        ctx.fillStyle = COL.ink2; ctx.font = '11px system-ui';
+        ctx.fillText(`BPFO ${fx.toFixed(0)}Hz`, px + 4, a.top + 12);
+      }
+    }
+    ctx.restore();
+  }
+};
+
+const specChart = new Chart(document.getElementById('spec-chart'), {
+  type: 'line', plugins: [faultLines],
+  data: { datasets: [{ label: '엔벨로프 진폭', data: [], borderColor: COL.s1,
+                       borderWidth: 1.4, pointRadius: 0, fill: false }] },
+  options: {
+    parsing: false, maintainAspectRatio: false,
+    scales: {
+      x: { type: 'linear', min: 0, max: 400, title: { display: true, text: 'Hz' }, grid: { color: COL.grid } },
+      y: { beginAtZero: true, grid: { color: COL.grid } },
+    },
+    plugins: { legend: { display: false }, faultLines: { freqs: null },
+               tooltip: { intersect: false, mode: 'nearest' } },
+  }
+});
+
+function trendChart(elId, color) {
+  return new Chart(document.getElementById(elId), {
+    type: 'line',
+    data: { datasets: [{ data: [], borderColor: color, borderWidth: 1.6, pointRadius: 0 }] },
+    options: {
+      parsing: false, maintainAspectRatio: false,
+      scales: {
+        x: { type: 'linear', title: { display: true, text: '분' }, grid: { color: COL.grid } },
+        y: { grid: { color: COL.grid } },
+      },
+      plugins: { legend: { display: false }, tooltip: { intersect: false, mode: 'nearest' } },
+    }
+  });
+}
+const rmsChart = trendChart('rms-chart', COL.s1);
+const kurtChart = trendChart('kurt-chart', COL.s7);
+
+/* ── Three.js 베어링 모델: 외륜 토러스 + 내륜 실린더 + 볼 8개 ── */
+const canvas = document.getElementById('twin-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
+camera.position.set(0, 2.2, 5.2);
+camera.lookAt(0, 0, 0);
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const dl = new THREE.DirectionalLight(0xffffff, 0.9);
+dl.position.set(3, 5, 4);
+scene.add(dl);
+
+const outerMat = new THREE.MeshStandardMaterial({ color: 0x0ca30c, metalness: 0.65, roughness: 0.35 });
+const steel = new THREE.MeshStandardMaterial({ color: 0x9a9a94, metalness: 0.85, roughness: 0.3 });
+const outer = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.32, 24, 72), outerMat);
+scene.add(outer);
+const inner = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.62, 40), steel);
+inner.rotation.x = Math.PI / 2;
+scene.add(inner);
+const ballGroup = new THREE.Group();
+for (let i = 0; i < 8; i++) {
+  const b = new THREE.Mesh(new THREE.SphereGeometry(0.22, 20, 20), steel.clone());
+  const th = i / 8 * Math.PI * 2;
+  b.position.set(Math.cos(th) * 1.08, Math.sin(th) * 1.08, 0);
+  ballGroup.add(b);
+}
+scene.add(ballGroup);
+
+let spinSpeed = 0.9, wobble = 0;
+function resize3d() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== w || canvas.height !== h) {
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h; camera.updateProjectionMatrix();
+  }
+}
+(function animate(t) {
+  requestAnimationFrame(animate);
+  resize3d();
+  ballGroup.rotation.z -= 0.012 * spinSpeed;
+  inner.rotation.y -= 0.03 * spinSpeed;
+  const w = wobble * Math.sin(t / 40);
+  scene.position.x = w; scene.position.y = w * 0.6;
+  renderer.render(scene, camera);
+})(0);
+
+/* ── 상태 반영 ── */
+const STATE = {
+  normal:    { label: '정상',      desc: '기준선 대비 RMS < 2배',                color: COL.good,     hex: 0x0ca30c, cls: '' },
+  degrading: { label: '열화 진행', desc: '점검 계획 수립 권고 (RMS 2~10배)',      color: COL.warning,  hex: 0xfab219, cls: 'warning' },
+  critical:  { label: '위험',      desc: '즉시 정지 검토! (RMS ≥ 10배)',          color: COL.critical, hex: 0xd03b3b, cls: 'critical' },
+};
+
+function applyState(s, feat, base) {
+  const st = STATE[s] || STATE.normal;
+  document.getElementById('lamp').className = 'lamp ' + st.cls;
+  document.getElementById('state-label').textContent = st.label;
+  document.getElementById('state-label').style.color = st.color;
+  document.getElementById('state-desc').textContent = st.desc;
+  outerMat.color.setHex(st.hex);
+  wobble = s === 'critical' ? 0.05 : s === 'degrading' ? 0.02 : 0;
+}
+
+/* ── WebSocket ── */
+let ws = null;
+function connect() {
+  if (ws) { ws.onclose = null; ws.close(); }
+  const bearing = document.getElementById('bearing').value;
+  const start = new URLSearchParams(location.search).get('start') || 1;
+  ws = new WebSocket(`ws://${location.host}/ws?bearing=${bearing}&start=${start}`);
+  ws.onmessage = ev => {
+    const d = JSON.parse(ev.data);
+    if (d.done) { document.getElementById('clock').textContent += ' — 재생 종료(수명 도달)'; return; }
+    document.getElementById('clock').textContent =
+      `${d.bearing} · 운전 ${d.minute}/${d.total_minutes}분 (1초=1분 압축 재생)`;
+    document.getElementById('progress').value = d.minute;
+    document.getElementById('progress').max = d.total_minutes;
+
+    const f = d.features;
+    const ratio = d.baseline_rms ? (f.rms / d.baseline_rms) : null;
+    document.getElementById('rms').innerHTML =
+      `${f.rms.toFixed(2)} <small>${ratio ? '(' + ratio.toFixed(1) + '×)' : ''}</small>`;
+    document.getElementById('kurt').textContent = f.kurtosis.toFixed(2);
+    document.getElementById('peak').textContent = f.peak.toFixed(1);
+    document.getElementById('crest').textContent = f.crest.toFixed(2);
+    document.getElementById('bpfo').textContent = d.bpfo_ratio.toFixed(1) + '×';
+
+    const rulEl = document.getElementById('rul');
+    const rulTile = document.getElementById('rul-tile');
+    if (d.rul_min === null) {
+      rulEl.textContent = d.gate_open ? '산출 중…' : '열화 전';
+      rulTile.classList.remove('critical');
+    } else {
+      rulEl.textContent = `${Math.round(d.rul_min)}분`;
+      rulTile.classList.toggle('critical', d.rul_min <= 10);
+    }
+
+    applyState(d.state, f, d.baseline_rms);
+    spinSpeed = d.state === 'critical' ? 0.4 : 0.9;
+
+    specChart.data.datasets[0].data = d.spectrum.f.map((x, i) => ({ x, y: d.spectrum.E[i] }));
+    specChart.options.plugins.faultLines.freqs = d.fault_freqs;
+    specChart.update();
+
+    rmsChart.data.datasets[0].data = d.history.map(h => ({ x: h.minute, y: h.rms }));
+    rmsChart.update();
+    kurtChart.data.datasets[0].data = d.history.map(h => ({ x: h.minute, y: h.kurtosis }));
+    kurtChart.update();
+  };
+  ws.onclose = () => { document.getElementById('clock').textContent = '연결 끊김 — ▶ 재생을 누르세요'; };
+}
+document.getElementById('restart').onclick = connect;
+document.getElementById('bearing').onchange = connect;
+connect();
+
+/* ── 실물 채널: 1초마다 /live 폴링 ── */
+const liveChart = trendChart('live-chart', COL.s7);
+liveChart.options.scales.x.title.text = '수신 순번';
+setInterval(async () => {
+  try {
+    const r = await fetch('/live');
+    const d = await r.json();
+    if (!d.latest) return;
+    document.getElementById('live-row').style.display = 'flex';
+    const age = Math.round(Date.now() / 1000 - d.latest.t);
+    document.getElementById('live-status').textContent =
+      `소스: ${d.latest.source} · 수신 ${d.history.length}건 · 마지막 수신 ${age}초 전`;
+    document.getElementById('live-rms').textContent = d.latest.rms.toFixed(3);
+    document.getElementById('live-kurt').textContent = d.latest.kurtosis.toFixed(2);
+    document.getElementById('live-ratio').textContent =
+      d.baseline_rms ? `(기준선 대비 ${(d.latest.rms / d.baseline_rms).toFixed(1)}×)` : '';
+    liveChart.data.datasets[0].data = d.history.map((h, i) => ({ x: i + 1, y: h.rms }));
+    liveChart.update();
+  } catch (e) { /* 서버 미기동 등은 무시 */ }
+}, 1000);
+</script>
+</body>
+</html>

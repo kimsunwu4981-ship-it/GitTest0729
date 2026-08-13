@@ -1,0 +1,10 @@
+numpy
+scipy
+pandas
+matplotlib
+fastapi
+uvicorn
+websockets
+requests
+remotezip
+pydantic
